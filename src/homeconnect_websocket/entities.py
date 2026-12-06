@@ -530,6 +530,7 @@ class Program(AvailableMixin, Entity):
         options: dict[str, str | int | bool] | None = None,
         *,
         override_options: bool = False,
+        full_option_set: bool,
     ) -> list[dict[str, Any]]:
         if options is None:
             options = {}
@@ -537,13 +538,6 @@ class Program(AvailableMixin, Entity):
             {"uid": option_uid, "value": option_value}
             for option_uid, option_value in options.items()
         ]
-        full_option_set = (
-            self._appliance.selected_program_entity is not None
-            and self._appliance.selected_program_entity.full_option_set
-        ) or (
-            self._appliance.active_program_entity is not None
-            and self._appliance.active_program_entity.full_option_set
-        )
         if override_options is False and full_option_set:
             _options.extend(
                 {"uid": option.uid, "value": option.value_shadow}
@@ -551,6 +545,25 @@ class Program(AvailableMixin, Entity):
                 if option.access == Access.READ_WRITE and option.uid not in options
             )
         return _options
+
+    def _root_full_option_set(self, root: str) -> bool:
+        """
+        Return whether the Appliance expects the full option set for this root.
+
+        ``fullOptionSet`` is declared per root and the two roots can disagree. A Bosch
+        Cookit (MCC9555DWC) for example reports ``selectedProgram access="readWrite"
+        fullOptionSet="false"`` together with ``activeProgram access="read"
+        fullOptionSet="true"``. Appliances police the options that come with a Program
+        write, so appending options the receiving root does not accept can fail with
+        400 BadRequest. The flag therefore has to be read from the root the message is
+        written to, not from whichever root happens to require the full set.
+        """
+        entity = (
+            self._appliance.selected_program_entity
+            if root == "selectedProgram"
+            else self._appliance.active_program_entity
+        )
+        return entity is not None and entity.full_option_set
 
     async def select(
         self,
@@ -564,7 +577,11 @@ class Program(AvailableMixin, Entity):
             action=Action.POST,
             data={
                 "program": self._uid,
-                "options": self._build_options(options=options, override_options=override_options),
+                "options": self._build_options(
+                    options=options,
+                    override_options=override_options,
+                    full_option_set=self._root_full_option_set("selectedProgram"),
+                ),
             },
         )
         await self._appliance.session.send_sync(message)
@@ -581,7 +598,11 @@ class Program(AvailableMixin, Entity):
             action=Action.POST,
             data={
                 "program": self._uid,
-                "options": self._build_options(options=options, override_options=override_options),
+                "options": self._build_options(
+                    options=options,
+                    override_options=override_options,
+                    full_option_set=self._root_full_option_set("activeProgram"),
+                ),
             },
         )
         await self._appliance.session.send_sync(message)
