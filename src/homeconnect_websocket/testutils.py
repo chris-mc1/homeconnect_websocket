@@ -203,6 +203,7 @@ class MockAppliance(HomeAppliance):
         self._description.update(description)
         self.info = self._description.get("info", {})
         self._task_manager = TaskManager()
+        self._logger = Mock(spec=logging.Logger)
         self._reconect = reconect
         self._ext_connection_state_callback = connection_callback
 
@@ -218,7 +219,7 @@ class MockAppliance(HomeAppliance):
             task_manager=self._task_manager,
         )
 
-        self.callback_manager = CallbackManager(self._task_manager, Mock(spec=logging.Logger))
+        self.callback_manager = CallbackManager(self._task_manager, self._logger)
         self.entities_uid = {}
         self.entities = {}
         self.status = {}
