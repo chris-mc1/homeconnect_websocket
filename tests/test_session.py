@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import ANY, AsyncMock, call
 
 import pytest
+from aiohttp import WSMessage, WSMsgType
 from homeconnect_websocket import (
     AllreadyConnectedError,
     AuthenticationError,
@@ -663,3 +664,78 @@ async def test_session_reconnect_auto_handshake(
             call(ConnectionState.CLOSED),
         ]
     )
+
+
+@pytest.mark.asyncio
+async def test_session_reconnect_receive_error(
+    appliance_server: Callable[..., Awaitable[ApplianceServer]],
+) -> None:
+    """Test reconnect when answering a ping fails because the transport is closing."""
+    appliance = await appliance_server(DEVICE_MESSAGE_SET_1)
+    connection_callback = AsyncMock()
+
+    session = HCSessionReconnect(
+        appliance.host,
+        app_name=TEST_APP_NAME,
+        app_id=TEST_APP_ID,
+        psk64=None,
+        handshake=False,
+        connection_state_callback=connection_callback,
+    )
+    await session.connect()
+    assert session.connected
+
+    # aiohttp raises ClientConnectionResetError from receive() while answering the ping,
+    # without marking the websocket as closed
+    websocket = session._socket._websocket
+    websocket._reader.feed_data(WSMessage(WSMsgType.PING, b"", None), 0)
+    websocket._writer.transport.close()
+    appliance.ws = None  # The test server keeps an aborted connection and refuses a second one
+
+    await asyncio.sleep(1)
+
+    assert session.connected
+    assert session._socket._websocket is not websocket
+
+    await session.close()
+
+    connection_callback.assert_has_awaits(
+        [
+            call(ConnectionState.CONNECTING),
+            call(ConnectionState.CONNECTED),
+            call(ConnectionState.RECONNECTING),
+            call(ConnectionState.CONNECTED),
+            call(ConnectionState.CLOSING),
+            call(ConnectionState.CLOSED),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_receive_error(
+    appliance_server: Callable[..., Awaitable[ApplianceServer]],
+) -> None:
+    """Test the session is closed when the receive loop ends with an unexpected error."""
+    appliance = await appliance_server(DEVICE_MESSAGE_SET_1)
+    connection_callback = AsyncMock()
+
+    session = HCSession(
+        appliance.host,
+        app_name=TEST_APP_NAME,
+        app_id=TEST_APP_ID,
+        psk64=None,
+        handshake=False,
+        connection_state_callback=connection_callback,
+    )
+    await session.connect()
+    assert session.connected
+
+    session._socket._receive = AsyncMock(side_effect=ValueError)
+    await appliance.ws.send_str("{}")
+
+    await asyncio.sleep(1)
+
+    assert not session.connected
+    assert session.connection_state == ConnectionState.ABNORMAL_CLOSURE
+
+    await session.close()
