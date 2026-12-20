@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from time import monotonic
 from typing import TYPE_CHECKING
 
-from homeconnect_websocket.task_manager import TaskManager
+from .task_manager import TaskManager
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
     from types import TracebackType
 
-    from homeconnect_websocket.entities import Entity
+    from .entities import Entity
+
+BLOCK_TIMEOUT = 2
 
 
 class CallbackManager:
@@ -76,7 +79,7 @@ class CallbackManager:
                 self._count -= 1
 
             if self._count == 0:
-                self._execute_scheduled_callbacks()
+                await self._execute_scheduled_callbacks()
 
     async def __aenter__(self) -> None:
         await self.acquire()
@@ -96,11 +99,23 @@ class CallbackManager:
         except Exception:
             self._logger.exception("Exception in external message handler")
 
-    def _execute_scheduled_callbacks(self) -> None:
+    async def _execute_scheduled_callbacks(self) -> None:
         if not self._lock.locked():
             msg = "Lock not acquired"
             raise RuntimeError(msg)
 
+        scheduled_tasks = set[asyncio.Task]()
         while self._scheduled_callbacks:
             callback, entity = self._scheduled_callbacks.pop()
-            self._task_manager.create_task(self._wrap_callback(callback, entity))
+            task = self._task_manager.create_task(self._wrap_callback(callback, entity))
+            scheduled_tasks.add(task)
+            task.add_done_callback(scheduled_tasks.remove)
+
+        await asyncio.sleep(0)
+        start_time = monotonic()
+        while scheduled_tasks:
+            _, pending = await asyncio.wait(scheduled_tasks, timeout=BLOCK_TIMEOUT)
+            if pending and monotonic() - start_time > BLOCK_TIMEOUT:
+                for task in pending:
+                    self._logger.warning("Canceling callback task: %s", task)
+                    task.cancel()
