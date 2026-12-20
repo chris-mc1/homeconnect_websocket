@@ -10,7 +10,9 @@
     ],
     "minimumReleaseAge": "3 days",
     "osvVulnerabilityAlerts": false,
-    "dependencyDashboardOSVVulnerabilitySummary": "all",
+    "dependencyDashboard": {
+        "osvVulnerabilitySummary": "all"
+    },
     "timezone": "Europe/Berlin",
     "pre-commit": {
         "enabled": true
