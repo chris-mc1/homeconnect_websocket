@@ -140,12 +140,14 @@ class HCSessionBase:
             await self._recv_loop()
         except (aiohttp.ClientConnectionError, aiohttp.ServerTimeoutError) as exc:
             self._logger.debug(exc)
+            await self._close_failed_websocket()
             raise ConnectionFailedError from exc
         except asyncio.CancelledError:
             self._logger.debug("Receive loop cancelled")
             raise
         except Exception:
             self._logger.exception("Receive loop Exception")
+            await self._close_failed_websocket()
         finally:
             if self._socket.closed:
                 self._logger.debug(
@@ -154,6 +156,17 @@ class HCSessionBase:
                     exc_info=self._socket._websocket.exception(),  # noqa: SLF001
                 )
                 self._set_connection_state(ConnectionState.ABNORMAL_CLOSURE)
+
+    async def _close_failed_websocket(self) -> None:
+        """
+        Close the websocket after the receive loop failed.
+
+        aiohttp doesn't mark the websocket as closed on every error, e.g. when the answer
+        to a ping can't be sent because the transport is closing. Nothing is received
+        anymore, so without closing it the session would stay CONNECTED forever.
+        """
+        if not self._socket.closed:
+            await self._socket._websocket.close()  # noqa: SLF001
 
     async def _recv_loop(self) -> None:
         self._logger.debug("Starting receive loop")
@@ -570,12 +583,14 @@ class HCSessionReconnect(HCSession):
             await self._recv_loop()
         except (aiohttp.ClientConnectionError, aiohttp.ServerTimeoutError) as exc:
             self._logger.debug(exc)
+            await self._close_failed_websocket()
         except asyncio.CancelledError:
             self._logger.debug("Receive loop cancelled")
             self._reconnect = False  # Disable reconnect on cancel
             raise
         except Exception:
             self._logger.exception("Receive loop Exception")
+            await self._close_failed_websocket()
         finally:
             if self._socket.closed:
                 self._logger.debug(
