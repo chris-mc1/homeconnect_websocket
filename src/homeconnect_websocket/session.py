@@ -513,6 +513,7 @@ class HCSessionReconnect(HCSession):
     """HomeConnect Session with reconnect."""
 
     _reconnect: bool = True
+    _reconnect_task: asyncio.Task[None] | None = None
 
     async def connect(self) -> None:
         """Open Connection with Appliance."""
@@ -530,21 +531,25 @@ class HCSessionReconnect(HCSession):
     async def _reconnect_loop(self) -> None:
         backoff = INITIAL_RECONNECT_DELAY
         while self._reconnect:
+            reader = None
             try:
                 await self._socket.connect()
 
                 if self._do_handshake:
                     init_message = await self._pre_handshake()
-                    self._task_manager.create_background_task(
+                    reader = self._task_manager.create_background_task(
                         self._wrap_recv_loop(), eager_start=True
                     )
                     await self._handshake(init_message)
-                    break
+                else:
+                    reader = self._task_manager.create_background_task(
+                        self._wrap_recv_loop(), eager_start=True
+                    )
+                    self._logger.info("Connected, no handshake")
+                    self._set_connection_state(ConnectionState.CONNECTED)
 
-                self._task_manager.create_background_task(self._wrap_recv_loop(), eager_start=True)
-                self._logger.info("Connected, no handshake")
-                self._set_connection_state(ConnectionState.CONNECTED)
-                break
+                if not self._socket.closed:
+                    break
 
             except ConnectionFailedError, aiohttp.ClientError, HCHandshakeError:
                 self._logger.debug("Reconnect failed")
@@ -562,6 +567,14 @@ class HCSessionReconnect(HCSession):
                 await self.close()
                 break
 
+            # The next attempt reuses the socket wrapper. Retire its old reader first.
+            if not self._socket.closed:
+                await self._socket.close()
+            if reader is not None:
+                await reader
+            if not self._reconnect:
+                break
+            self._set_connection_state(ConnectionState.RECONNECTING)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, MAX_RECONNECT_DELAY)
 
@@ -585,6 +598,9 @@ class HCSessionReconnect(HCSession):
                 )
                 if self._reconnect:
                     self._set_connection_state(ConnectionState.RECONNECTING)
-                    self._task_manager.create_background_task(self._reconnect_loop())
+                    if self._reconnect_task is None or self._reconnect_task.done():
+                        self._reconnect_task = self._task_manager.create_background_task(
+                            self._reconnect_loop()
+                        )
                 else:
                     self._set_connection_state(ConnectionState.ABNORMAL_CLOSURE)

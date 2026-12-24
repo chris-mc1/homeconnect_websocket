@@ -663,3 +663,70 @@ async def test_session_reconnect_auto_handshake(
             call(ConnectionState.CLOSED),
         ]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True], ids=["timeout", "disconnect"])
+async def test_reconnect_handshake_retry(
+    appliance_server: Callable[..., Awaitable[ApplianceServer]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    disconnect: bool,
+) -> None:
+    """Retry a failed handshake with one reconnect loop and no stale reader."""
+    appliance = await appliance_server(DEVICE_MESSAGE_SET_1)
+    session = HCSessionReconnect(appliance.host, TEST_APP_NAME, TEST_APP_ID, None)
+    await session.connect()
+
+    monkeypatch.setattr("homeconnect_websocket.session.INITIAL_RECONNECT_DELAY", 0.05)
+    reconnect = AsyncMock(wraps=session._reconnect_loop)
+    monkeypatch.setattr(session, "_reconnect_loop", reconnect)
+    handshake = session._handshake
+    recovered = asyncio.Event()
+    attempts = 0
+
+    async def fail_once(init: Message) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if disconnect:
+                await appliance.ws.close()
+            raise TimeoutError
+        await handshake(init)
+        recovered.set()
+
+    monkeypatch.setattr(session, "_handshake", fail_once)
+    try:
+        await appliance.ws.close()
+        async with asyncio.timeout(2):
+            await recovered.wait()
+        assert session.connected
+        reconnect.assert_awaited_once()
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_close_during_reconnect_backoff(
+    appliance_server: Callable[..., Awaitable[ApplianceServer]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing during backoff must not close an already released client session."""
+    appliance = await appliance_server(DEVICE_MESSAGE_SET_1)
+    session = HCSessionReconnect(appliance.host, TEST_APP_NAME, TEST_APP_ID, None)
+    await session.connect()
+
+    retired = asyncio.Event()
+    close = session._socket.close
+
+    async def close_socket() -> None:
+        await close()
+        retired.set()
+
+    monkeypatch.setattr(session._socket, "close", close_socket)
+    monkeypatch.setattr(session, "_handshake", AsyncMock(side_effect=TimeoutError))
+    await appliance.ws.close()
+    async with asyncio.timeout(2):
+        await retired.wait()
+    await session.close()
+    assert session.connection_state == ConnectionState.CLOSED
